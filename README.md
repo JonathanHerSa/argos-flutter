@@ -1,0 +1,25 @@
+# argos_flutter
+
+Manda los errores de una app Flutter a Argos, con lo que pasó justo antes. Sin `ARGOS_URL` (https) y
+`ARGOS_INGEST_TOKEN` no hace nada.
+
+```yaml
+dependencies:
+  argos_flutter:
+    path: ../argos-flutter
+```
+
+```dart
+final argos = Argos(release: '1.4.0+12')..install();
+
+argos.userId = user.id;                                   // nunca un correo
+argos.addBreadcrumb('navigation', '/facturas');
+argos.addBreadcrumb('request', 'POST /api/pagos', status: 500);
+await argos.captureError(error, stack);                   // errores que sí atrapas
+```
+
+Se compila con `--dart-define=ARGOS_URL=... --dart-define=ARGOS_INGEST_TOKEN=...`. El token queda dentro de la
+app: usa uno propio para ella, que solo sirve para enviar.
+
+Antes de salir del teléfono se quitan correos, tokens, contraseñas y números de tarjeta, y las direcciones
+pierden su query. Máximo 20 envíos por minuto.
