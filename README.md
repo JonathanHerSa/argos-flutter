@@ -23,3 +23,7 @@ app: usa uno propio para ella, que solo sirve para enviar.
 
 Antes de salir del teléfono se quitan correos, tokens, contraseñas y números de tarjeta, y las direcciones
 pierden su query. Máximo 20 envíos por minuto.
+
+## Licencia
+
+[MPL-2.0](LICENSE).
