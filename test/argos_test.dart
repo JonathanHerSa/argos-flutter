@@ -1,7 +1,8 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:argos_flutter/argos_flutter.dart';
-import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -107,4 +108,35 @@ void main() {
       expect(sent.single['message'], contains('ui'));
     },
   );
+
+  testWidgets('the navigator observer records the screens visited', (
+    tester,
+  ) async {
+    final client = argos();
+    final navigator = GlobalKey<NavigatorState>();
+    await tester.pumpWidget(
+      Directionality(
+        textDirection: TextDirection.ltr,
+        child: Navigator(
+          key: navigator,
+          observers: [ArgosNavigatorObserver(client)],
+          onGenerateRoute: (settings) => PageRouteBuilder<void>(
+            settings: settings,
+            pageBuilder: (_, _, _) => const SizedBox(),
+          ),
+        ),
+      ),
+    );
+    unawaited(navigator.currentState!.pushNamed('/facturas'));
+    await tester.pumpAndSettle();
+    navigator.currentState!.pop();
+    await tester.pumpAndSettle();
+    await tester.runAsync(() => client.captureError(StateError('x'), null));
+
+    final crumbs = sent.single['breadcrumbs'] as List<dynamic>;
+    expect(
+      [for (final crumb in crumbs) (crumb as Map)['message']],
+      ['/', '/facturas', '/'],
+    );
+  });
 }

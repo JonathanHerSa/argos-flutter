@@ -6,7 +6,9 @@ Manda los errores de una app Flutter a Argos, con lo que pasó justo antes. Sin 
 ```yaml
 dependencies:
   argos_flutter:
-    path: ../argos-flutter
+    git:
+      url: https://github.com/JonathanHerSa/argos-flutter.git
+      ref: v0.1.0
 ```
 
 ```dart
@@ -17,6 +19,9 @@ argos.addBreadcrumb('navigation', '/facturas');
 argos.addBreadcrumb('request', 'POST /api/pagos', status: 500);
 await argos.captureError(error, stack);                   // errores que sí atrapas
 ```
+
+Para registrar solas las pantallas visitadas, agrega `ArgosNavigatorObserver(argos)` a `navigatorObservers`
+(o a `observers` de `GoRouter`).
 
 Se compila con `--dart-define=ARGOS_URL=... --dart-define=ARGOS_INGEST_TOKEN=...`. El token queda dentro de la
 app: usa uno propio para ella, que solo sirve para enviar.

@@ -6,6 +6,7 @@ import 'dart:collection';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:http/http.dart' as http;
 
 const _localHosts = {'localhost', '127.0.0.1', '::1'};
@@ -174,4 +175,28 @@ class Argos {
       _failures = 0;
     }
   }
+}
+
+/// Records the named screens visited. Only route names: never their arguments.
+class ArgosNavigatorObserver extends NavigatorObserver {
+  ArgosNavigatorObserver(this.argos);
+
+  final Argos argos;
+
+  void _record(Route<dynamic>? route) {
+    final name = route?.settings.name;
+    if (name != null) argos.addBreadcrumb('navigation', name);
+  }
+
+  @override
+  void didPush(Route<dynamic> route, Route<dynamic>? previousRoute) =>
+      _record(route);
+
+  @override
+  void didPop(Route<dynamic> route, Route<dynamic>? previousRoute) =>
+      _record(previousRoute);
+
+  @override
+  void didReplace({Route<dynamic>? newRoute, Route<dynamic>? oldRoute}) =>
+      _record(newRoute);
 }
