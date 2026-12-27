@@ -1,6 +1,6 @@
 # argos_flutter
 
-Manda a Argos los errores de una app Flutter (con lo que pasó justo antes), sus logs y cuánto tardan sus peticiones. Sin `ARGOS_URL` (https) y
+Manda a Argos los errores de una app Flutter (con lo que pasó justo antes), sus logs, cuánto tardan sus peticiones y las trazas de las lentas o fallidas. Sin `ARGOS_URL` (https) y
 `ARGOS_INGEST_TOKEN` no hace nada.
 
 ```yaml
@@ -8,7 +8,7 @@ dependencies:
   argos_flutter:
     git:
       url: https://github.com/JonathanHerSa/argos-flutter.git
-      ref: v0.2.0
+      ref: v0.3.0
 ```
 
 ```dart
@@ -34,7 +34,8 @@ void main() => runWithArgos(() => miReporte, () async {
 ```
 
 De cada petición salen método, ruta, duración y estado; las que fallan (5xx o sin respuesta) quedan además en los
-logs. Para anotar lo tuyo: `argos.log('No se pudo sincronizar', level: 'error')`. Se envía por lotes cada minuto y
+logs. Las que fallan o tardan más de un segundo dejan también una traza. `argos.captureDebugPrint()` guarda como
+advertencia las líneas de `debugPrint` que dicen que algo falló. Para anotar lo tuyo: `argos.log('No se pudo sincronizar', level: 'error')`. Se envía por lotes cada minuto y
 al pasar la app a segundo plano.
 
 Se compila con `--dart-define=ARGOS_URL=... --dart-define=ARGOS_INGEST_TOKEN=...`. El token queda dentro de la

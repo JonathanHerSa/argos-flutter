@@ -176,7 +176,23 @@ void main() {
     await client.flush();
     await client.flush();
 
-    expect(paths, ['/api/v1/ingest/logs', '/api/v1/ingest/performance']);
+    expect(paths, [
+      '/api/v1/ingest/otlp/v1/traces',
+      '/api/v1/ingest/logs',
+      '/api/v1/ingest/performance',
+    ]);
+    final traces = sent.removeAt(0);
+    final spans =
+        traces['resourceSpans'][0]['scopeSpans'][0]['spans'] as List<dynamic>;
+    expect(
+      [for (final span in spans) (span as Map)['name']],
+      ['POST /falla', 'GET /caida'],
+    );
+    expect((spans.first as Map)['traceId'], hasLength(32));
+    expect(
+      (sent.first['records'] as List).first['traceId'],
+      (spans.first as Map)['traceId'],
+    );
     final records = sent.first['records'] as List<dynamic>;
     expect(
       [for (final record in records) (record as Map)['message']],
@@ -192,6 +208,26 @@ void main() {
     expect((items.first as Map)['hourBucket'], '2026-01-01T10:00:00.000Z');
     expect((items[1] as Map)['errorCount'], 1);
     expect(jsonEncode(sent), isNot(contains('correo')));
+  });
+
+  test('keeps the printed lines that say something failed', () async {
+    final previous = debugPrint;
+    var printed = 0;
+    debugPrint = (message, {wrapWidth}) => printed += 1;
+    addTearDown(() => debugPrint = previous);
+
+    final client = argos()..captureDebugPrint();
+    debugPrint('todo bien');
+    debugPrint('No se pudo cargar https://api.test/x?token=abc');
+    debugPrint('#0 error en la pila');
+    await client.flush();
+
+    expect(printed, 3);
+    final records = sent.single['records'] as List<dynamic>;
+    expect(
+      (records.single as Map)['message'],
+      'No se pudo cargar https://api.test/x',
+    );
   });
 
   test('runWithArgos measures the top-level functions too', () async {

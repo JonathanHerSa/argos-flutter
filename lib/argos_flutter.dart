@@ -1,9 +1,10 @@
-/// Errors, logs and HTTP performance of a Flutter app, sent to Argos (`/api/v1/ingest/*`).
+/// Errors, logs, HTTP performance and traces of a Flutter app, sent to Argos (`/api/v1/ingest/*`).
 library;
 
 import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
@@ -18,6 +19,17 @@ const _maxPendingLogs = 100;
 const _maxRoutes = 100;
 const _maxSamples = 200;
 const _flushEvery = Duration(seconds: 60);
+const _maxPendingTraces = 30;
+
+/// A request this slow, or one that failed, leaves a trace.
+const _slowRequest = Duration(seconds: 1);
+
+/// A line of `debugPrint` worth keeping: it says something did not work.
+final _failureLine = RegExp(
+  r'error|exception|fail|fall[óo]|no se pudo|timeout',
+  caseSensitive: false,
+);
+final _query = RegExp(r'(https?://[^\s?#]+)[?#]\S*');
 
 /// What Argos takes in `/ingest/logs`.
 const _logLevels = {'debug', 'info', 'warn', 'error', 'fatal'};
@@ -80,6 +92,9 @@ class Argos {
 
   final _logs = Queue<Map<String, Object>>();
   final _routes = <String, _Route>{};
+  final _traces = Queue<Map<String, Object>>();
+  final _random = Random();
+  DebugPrintCallback? _debugPrint;
   Timer? _flushTimer;
   AppLifecycleListener? _lifecycle;
 
@@ -119,18 +134,39 @@ class Argos {
     if (_breadcrumbs.length > _maxBreadcrumbs) _breadcrumbs.removeFirst();
   }
 
+  /// Also keeps, as `warn` logs, the `debugPrint` lines that say something failed. What is printed does not change.
+  void captureDebugPrint() {
+    if (!isActive || _debugPrint != null) return;
+    final original = _debugPrint = debugPrint;
+    String? last;
+    debugPrint = (message, {wrapWidth}) {
+      original(message, wrapWidth: wrapWidth);
+      // Framework dumps (indented, boxed or stack lines) belong to errors already reported.
+      if (message == null || message == last) return;
+      if (message.startsWith(RegExp(r'[\s═╡#]'))) return;
+      if (!_failureLine.hasMatch(message)) return;
+      last = message;
+      log(message);
+    };
+  }
+
   /// A line for the Argos logs. [level] is `debug`, `info`, `warn`, `error` or `fatal`; the system keeps from
   /// `warn` up unless told otherwise. Sent in batches.
   void log(
     String message, {
     String level = 'warn',
     Map<String, Object?>? attributes,
+    String? traceId,
   }) {
     if (!isActive || !_logLevels.contains(level)) return;
     final user = userId;
     _logs.add({
       'level': level,
-      'message': _clean(message, 2000),
+      'message': _clean(
+        message.replaceAllMapped(_query, (match) => match[1]!),
+        2000,
+      ),
+      'traceId': ?traceId,
       'at': _now().toUtc().toIso8601String(),
       'attributes': ?attributes == null
           ? null
@@ -152,12 +188,16 @@ class Argos {
     final route = _routeOf(url.path);
     final failed = status == null || status >= 500;
     addBreadcrumb('request', '$verb $route', status: status);
+    final traceId = failed || duration >= _slowRequest
+        ? _trace(verb, route, url.host, duration, status)
+        : null;
     if (failed) {
       log(
         status == null
             ? '$verb $route: sin respuesta'
             : '$verb $route: $status',
         attributes: {'ms': duration.inMilliseconds, 'host': url.host},
+        traceId: traceId,
       );
     }
     final now = _now().toUtc();
@@ -170,6 +210,43 @@ class Argos {
     }
     bucket.add(duration.inMilliseconds, failed: failed);
     _scheduleFlush();
+  }
+
+  String _hex(int length) => [
+    for (var i = 0; i < length; i += 1) _random.nextInt(16).toRadixString(16),
+  ].join();
+
+  /// The request as an OpenTelemetry trace of one step.
+  String _trace(
+    String method,
+    String route,
+    String host,
+    Duration duration,
+    int? status,
+  ) {
+    final traceId = _hex(32);
+    final end = _now().toUtc().microsecondsSinceEpoch;
+    Map<String, Object> text(String key, String value) => {
+      'key': key,
+      'value': {'stringValue': value},
+    };
+    _traces.add({
+      'traceId': traceId,
+      'spanId': _hex(16),
+      'name': '$method $route',
+      'kind': 3,
+      'startTimeUnixNano': '${end - duration.inMicroseconds}000',
+      'endTimeUnixNano': '${end}000',
+      'status': {'code': status == null || status >= 500 ? 2 : 1},
+      'attributes': [
+        text('http.request.method', method),
+        text('url.path', route),
+        text('server.address', host),
+        if (status != null) text('http.response.status_code', '$status'),
+      ],
+    });
+    if (_traces.length > _maxPendingTraces) _traces.removeFirst();
+    return traceId;
   }
 
   static String _routeOf(String path) {
@@ -193,7 +270,7 @@ class Argos {
     }
   }
 
-  /// Sends the pending logs and request timings. What Argos cannot take now is dropped.
+  /// Sends the pending logs, request timings and traces. What Argos cannot take now is dropped.
   Future<void> flush() async {
     _flushTimer?.cancel();
     _flushTimer = null;
@@ -201,6 +278,19 @@ class Argos {
     _logs.clear();
     final routes = [..._routes.values];
     _routes.clear();
+    final spans = [..._traces];
+    _traces.clear();
+    if (spans.isNotEmpty) {
+      await _post('otlp/v1/traces', {
+        'resourceSpans': [
+          {
+            'scopeSpans': [
+              {'spans': spans},
+            ],
+          },
+        ],
+      }, _now());
+    }
     if (logs.isNotEmpty) {
       await _post('logs', {
         'records': logs,

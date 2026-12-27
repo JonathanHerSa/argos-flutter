@@ -1,6 +1,6 @@
 name: argos_flutter
-description: Errores, logs y rendimiento de apps Flutter hacia Argos.
-version: 0.2.0
+description: Errores, logs, rendimiento y trazas de apps Flutter hacia Argos.
+version: 0.3.0
 publish_to: none
 
 environment:
