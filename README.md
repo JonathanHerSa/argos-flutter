@@ -8,7 +8,7 @@ dependencies:
   argos_flutter:
     git:
       url: https://github.com/JonathanHerSa/argos-flutter.git
-      ref: v0.3.0
+      ref: v0.4.0
 ```
 
 ```dart
@@ -34,7 +34,14 @@ void main() => runWithArgos(() => miReporte, () async {
 ```
 
 De cada petición salen método, ruta, duración y estado; las que fallan (5xx o sin respuesta) quedan además en los
-logs. Las que fallan o tardan más de un segundo dejan también una traza. `argos.captureDebugPrint()` guarda como
+logs. Las que fallan o tardan un segundo o más dejan también una traza, igual que una muestra fija del 5 %.
+
+Las peticiones a los dominios de `hosts` llevan la cabecera W3C `traceparent` (salvo que ya la traigan), para que la
+traza del servidor cuelgue de la del teléfono; sin `hosts` no se agrega, y nunca en lo que se manda a Argos. En
+Flutter web, el servidor debe permitirla en CORS (`Access-Control-Allow-Headers`). Un error capturado en los 10
+segundos siguientes a una petición fallida lleva su `traceId`.
+
+`argos.captureDebugPrint()` guarda como
 advertencia las líneas de `debugPrint` que dicen que algo falló. Para anotar lo tuyo: `argos.log('No se pudo sincronizar', level: 'error')`. Se envía por lotes cada minuto y
 al pasar la app a segundo plano.
 

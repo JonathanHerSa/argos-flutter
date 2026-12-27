@@ -21,8 +21,20 @@ const _maxSamples = 200;
 const _flushEvery = Duration(seconds: 60);
 const _maxPendingTraces = 30;
 
-/// A request this slow, or one that failed, leaves a trace.
+/// A request this slow, or one that failed, leaves a trace; of the rest, [_sampled] ones do.
 const _slowRequest = Duration(seconds: 1);
+
+/// An error this soon after a failed request is taken to be part of its trace.
+const _failureLinksFor = Duration(seconds: 10);
+
+final _traceparent = RegExp(r'^00-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}$');
+
+/// 5 %, decided by the trace id alone.
+bool _sampled(String traceId) =>
+    int.parse(traceId.substring(24), radix: 16) % 100 < 5;
+
+/// The ids of one request's span; [parentSpanId] only when the caller brought its own `traceparent`.
+typedef _Context = ({String traceId, String spanId, String? parentSpanId});
 
 /// A line of `debugPrint` worth keeping: it says something did not work.
 final _failureLine = RegExp(
@@ -95,6 +107,7 @@ class Argos {
   final _traces = Queue<Map<String, Object>>();
   final _random = Random();
   DebugPrintCallback? _debugPrint;
+  ({String traceId, DateTime at})? _lastFailure;
   Timer? _flushTimer;
   AppLifecycleListener? _lifecycle;
 
@@ -157,6 +170,7 @@ class Argos {
     String level = 'warn',
     Map<String, Object?>? attributes,
     String? traceId,
+    String? spanId,
   }) {
     if (!isActive || !_logLevels.contains(level)) return;
     final user = userId;
@@ -167,6 +181,7 @@ class Argos {
         2000,
       ),
       'traceId': ?traceId,
+      'spanId': ?spanId,
       'at': _now().toUtc().toIso8601String(),
       'attributes': ?attributes == null
           ? null
@@ -182,22 +197,37 @@ class Argos {
 
   /// One request the app made: its duration for the performance of the route, a breadcrumb, and a log when it
   /// failed. Never the query, headers or bodies.
-  void recordRequest(String method, Uri url, Duration duration, {int? status}) {
+  void recordRequest(
+    String method,
+    Uri url,
+    Duration duration, {
+    int? status,
+  }) => _record(method, url, duration, status, _newContext());
+
+  void _record(
+    String method,
+    Uri url,
+    Duration duration,
+    int? status,
+    _Context context,
+  ) {
     if (!isActive || url.host == _endpoint?.host) return;
     final verb = method.toUpperCase();
     final route = _routeOf(url.path);
     final failed = status == null || status >= 500;
     addBreadcrumb('request', '$verb $route', status: status);
-    final traceId = failed || duration >= _slowRequest
-        ? _trace(verb, route, url.host, duration, status)
-        : null;
+    if (failed || duration >= _slowRequest || _sampled(context.traceId)) {
+      _trace(context, verb, route, url.host, duration, status);
+    }
     if (failed) {
+      _lastFailure = (traceId: context.traceId, at: _now());
       log(
         status == null
             ? '$verb $route: sin respuesta'
             : '$verb $route: $status',
         attributes: {'ms': duration.inMilliseconds, 'host': url.host},
-        traceId: traceId,
+        traceId: context.traceId,
+        spanId: context.spanId,
       );
     }
     final now = _now().toUtc();
@@ -216,23 +246,42 @@ class Argos {
     for (var i = 0; i < length; i += 1) _random.nextInt(16).toRadixString(16),
   ].join();
 
+  _Context _newContext() =>
+      (traceId: _hex(32), spanId: _hex(16), parentSpanId: null);
+
+  /// Adds the W3C `traceparent`, so the server's spans hang from the one this phone sends. One set by the caller
+  /// stays: its trace is joined, as a child of its span.
+  _Context _propagate(Map<String, String> headers) {
+    final context = _newContext();
+    final given = headers['traceparent'];
+    if (given == null) {
+      final flags = _sampled(context.traceId) ? '01' : '00';
+      headers['traceparent'] = '00-${context.traceId}-${context.spanId}-$flags';
+      return context;
+    }
+    final match = _traceparent.firstMatch(given);
+    if (match == null) return context;
+    return (traceId: match[1]!, spanId: context.spanId, parentSpanId: match[2]);
+  }
+
   /// The request as an OpenTelemetry trace of one step.
-  String _trace(
+  void _trace(
+    _Context context,
     String method,
     String route,
     String host,
     Duration duration,
     int? status,
   ) {
-    final traceId = _hex(32);
     final end = _now().toUtc().microsecondsSinceEpoch;
     Map<String, Object> text(String key, String value) => {
       'key': key,
       'value': {'stringValue': value},
     };
     _traces.add({
-      'traceId': traceId,
-      'spanId': _hex(16),
+      'traceId': context.traceId,
+      'spanId': context.spanId,
+      'parentSpanId': ?context.parentSpanId,
       'name': '$method $route',
       'kind': 3,
       'startTimeUnixNano': '${end - duration.inMicroseconds}000',
@@ -246,7 +295,6 @@ class Argos {
       ],
     });
     if (_traces.length > _maxPendingTraces) _traces.removeFirst();
-    return traceId;
   }
 
   static String _routeOf(String path) {
@@ -318,6 +366,7 @@ class Argos {
     if (!_maySend(now)) return;
     final message = error.toString().trim();
     final user = userId;
+    final failure = _lastFailure;
     await _post('errors', {
       'occurredAt': now.toUtc().toIso8601String(),
       'level': level,
@@ -329,6 +378,8 @@ class Argos {
       if (user != null && !user.contains('@')) 'userId': user,
       if (_breadcrumbs.isNotEmpty) 'breadcrumbs': [..._breadcrumbs],
       'platform': 'flutter',
+      if (failure != null && now.difference(failure.at) <= _failureLinksFor)
+        'traceId': failure.traceId,
     }, now);
   }
 
@@ -451,7 +502,8 @@ class _Route {
 
 /// Runs [body] so that every `http.Client()` and top-level `http.get/post` inside it is measured by the [Argos]
 /// that [argos] returns at the moment of each request; with none yet, nothing is recorded. Wrap the whole `main`.
-/// [hosts] limits what is measured to those hosts and their subdomains.
+/// [hosts] limits what is measured to those hosts and their subdomains; only those get a `traceparent` header,
+/// so with none listed no request does.
 R runWithArgos<R>(
   Argos? Function() argos,
   R Function() body, {
@@ -472,6 +524,18 @@ class ArgosHttpClient extends http.BaseClient {
 
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
+    final host = request.url.host;
+    final measured =
+        hosts.isEmpty ||
+        hosts.any((known) => host == known || host.endsWith('.$known'));
+    final reporter = measured && hosts.isNotEmpty ? argos() : null;
+    // Never on what goes to Argos itself.
+    final context =
+        reporter != null &&
+            reporter.isActive &&
+            host != reporter._endpoint?.host
+        ? reporter._propagate(request.headers)
+        : null;
     final watch = Stopwatch()..start();
     int? status;
     try {
@@ -479,16 +543,14 @@ class ArgosHttpClient extends http.BaseClient {
       status = response.statusCode;
       return response;
     } finally {
-      final host = request.url.host;
-      if (hosts.isEmpty ||
-          hosts.any((known) => host == known || host.endsWith('.$known'))) {
-        argos()?.recordRequest(
-          request.method,
-          request.url,
-          watch.elapsed,
-          status: status,
-        );
-      }
+      final target = measured ? argos() : null;
+      target?._record(
+        request.method,
+        request.url,
+        watch.elapsed,
+        status,
+        context ?? target._newContext(),
+      );
     }
   }
 

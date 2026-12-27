@@ -184,14 +184,19 @@ void main() {
     final traces = sent.removeAt(0);
     final spans =
         traces['resourceSpans'][0]['scopeSpans'][0]['spans'] as List<dynamic>;
+    // The good ones are there only when sampled.
+    final failed = [
+      for (final span in spans.cast<Map<dynamic, dynamic>>())
+        if (span['name'] != 'GET /facturas') span,
+    ];
     expect(
-      [for (final span in spans) (span as Map)['name']],
+      [for (final span in failed) span['name']],
       ['POST /falla', 'GET /caida'],
     );
-    expect((spans.first as Map)['traceId'], hasLength(32));
+    expect(failed.first['traceId'], hasLength(32));
     expect(
       (sent.first['records'] as List).first['traceId'],
-      (spans.first as Map)['traceId'],
+      failed.first['traceId'],
     );
     final records = sent.first['records'] as List<dynamic>;
     expect(
@@ -208,6 +213,104 @@ void main() {
     expect((items.first as Map)['hourBucket'], '2026-01-01T10:00:00.000Z');
     expect((items[1] as Map)['errorCount'], 1);
     expect(jsonEncode(sent), isNot(contains('correo')));
+  });
+
+  group('trace context', () {
+    final pattern = RegExp(r'^00-([0-9a-f]{32})-([0-9a-f]{16})-(0[01])$');
+    late Map<String, String?> seen;
+
+    ArgosHttpClient app(Argos client, {Set<String> hosts = const {'a.test'}}) =>
+        ArgosHttpClient(
+          () => client,
+          MockClient((request) async {
+            seen[request.url.toString()] = request.headers['traceparent'];
+            return http.Response('', request.url.path == '/falla' ? 503 : 200);
+          }),
+          hosts: hosts,
+        );
+
+    List<dynamic> spans() => [
+      for (final body in sent)
+        if (body.containsKey('resourceSpans'))
+          ...body['resourceSpans'][0]['scopeSpans'][0]['spans'] as List,
+    ];
+
+    setUp(() => seen = {});
+
+    test('joins header, span, log and error', () async {
+      var time = DateTime.utc(2026);
+      final client = argos(now: () => time);
+      await app(client).get(Uri.parse('https://a.test/falla'));
+      final [_, traceId!, spanId!, flags!] = pattern
+          .firstMatch(seen.values.single!)!
+          .groups([0, 1, 2, 3]);
+      expect(
+        flags,
+        int.parse(traceId.substring(24), radix: 16) % 100 < 5 ? '01' : '00',
+      );
+
+      time = time.add(const Duration(seconds: 10));
+      await client.captureError(StateError('x'), null);
+      time = time.add(const Duration(seconds: 1));
+      await client.captureError(StateError('y'), null);
+      await client.flush();
+
+      expect(sent[0]['traceId'], traceId);
+      expect(sent[1], isNot(contains('traceId')));
+      expect((spans().single as Map)['traceId'], traceId);
+      expect((spans().single as Map)['spanId'], spanId);
+      final record = sent.firstWhere(
+        (body) => body.containsKey('records'),
+      )['records'][0];
+      expect(record['traceId'], traceId);
+      expect(record['spanId'], spanId);
+    });
+
+    test('sends only the sampled ones of the good and fast', () async {
+      final client = argos();
+      final http = app(client);
+      final sampled = <String>[];
+      // Under the thirty traces kept between flushes.
+      for (var index = 0; index < 200; index += 1) {
+        final url = 'https://a.test/$index';
+        await http.get(Uri.parse(url));
+        final match = pattern.firstMatch(seen[url]!)!;
+        if (match[3] == '01') sampled.add(match[1]!);
+      }
+      await client.flush();
+
+      expect([for (final span in spans()) (span as Map)['traceId']], sampled);
+    });
+
+    test(
+      'adds no header outside the hosts, without them or to Argos',
+      () async {
+        final client = argos();
+        await app(client).get(Uri.parse('https://otro.test/x'));
+        await app(client, hosts: {}).get(Uri.parse('https://a.test/x'));
+        await app(
+          client,
+          hosts: {'argos.test'},
+        ).post(Uri.parse('https://argos.test/api/v1/ingest/logs'));
+
+        expect(seen.values, everyElement(isNull));
+      },
+    );
+
+    test('keeps the header of the caller and joins its trace', () async {
+      final client = argos();
+      final given = '00-${'a' * 32}-${'b' * 16}-01';
+      await app(
+        client,
+      ).get(Uri.parse('https://a.test/falla'), headers: {'Traceparent': given});
+      await client.flush();
+
+      expect(seen.values.single, given);
+      final span = spans().single as Map;
+      expect(span['traceId'], 'a' * 32);
+      expect(span['parentSpanId'], 'b' * 16);
+      expect(span['spanId'], isNot('b' * 16));
+    });
   });
 
   test('keeps the printed lines that say something failed', () async {
