@@ -139,4 +139,65 @@ void main() {
       ['/', '/facturas', '/'],
     );
   });
+
+  test('sends logs and request timings in batches, to be summed', () async {
+    final paths = <String>[];
+    final client = Argos(
+      url: 'https://argos.test',
+      token: 't',
+      now: () => DateTime.utc(2026, 1, 1, 10, 30),
+      client: MockClient((request) async {
+        paths.add(request.url.path);
+        sent.add(jsonDecode(request.body) as Map<String, dynamic>);
+        return http.Response('', 202);
+      }),
+    );
+    final app = ArgosHttpClient(
+      () => client,
+      MockClient((request) async {
+        if (request.url.path.endsWith('/caida')) {
+          throw http.ClientException('sin red');
+        }
+        return http.Response('', request.url.path == '/falla' ? 503 : 200);
+      }),
+      hosts: {'coorsa.test'},
+    );
+
+    await app.get(Uri.parse('https://api.coorsa.test/facturas?correo=a@b.co'));
+    await app.get(Uri.parse('https://api.coorsa.test/facturas'));
+    await app.post(Uri.parse('https://coorsa.test/falla'));
+    await expectLater(
+      app.get(Uri.parse('https://coorsa.test/caida')),
+      throwsA(isA<http.ClientException>()),
+    );
+    await app.get(Uri.parse('https://terceros.test/x'));
+    client.log('cuidado con ana@example.com', attributes: {'id': 7});
+    client.log('nada', level: 'no-existe');
+    await client.flush();
+    await client.flush();
+
+    expect(paths, ['/api/v1/ingest/logs', '/api/v1/ingest/performance']);
+    final records = sent.first['records'] as List<dynamic>;
+    expect(
+      [for (final record in records) (record as Map)['message']],
+      ['POST /falla: 503', 'GET /caida: sin respuesta', 'cuidado con [EMAIL]'],
+    );
+    expect(sent.last['mode'], 'add');
+    final items = sent.last['items'] as List<dynamic>;
+    expect(
+      [for (final item in items) (item as Map)['route']],
+      ['/facturas', '/falla', '/caida'],
+    );
+    expect((items.first as Map)['count'], 2);
+    expect((items.first as Map)['hourBucket'], '2026-01-01T10:00:00.000Z');
+    expect((items[1] as Map)['errorCount'], 1);
+    expect(jsonEncode(sent), isNot(contains('correo')));
+  });
+
+  test('runWithArgos measures the top-level functions too', () async {
+    final client = argos();
+    await runWithArgos(() => client, () async {
+      expect(http.Client(), isA<ArgosHttpClient>());
+    });
+  });
 }

@@ -1,6 +1,6 @@
 # argos_flutter
 
-Manda los errores de una app Flutter a Argos, con lo que pasó justo antes. Sin `ARGOS_URL` (https) y
+Manda a Argos los errores de una app Flutter (con lo que pasó justo antes), sus logs y cuánto tardan sus peticiones. Sin `ARGOS_URL` (https) y
 `ARGOS_INGEST_TOKEN` no hace nada.
 
 ```yaml
@@ -8,7 +8,7 @@ dependencies:
   argos_flutter:
     git:
       url: https://github.com/JonathanHerSa/argos-flutter.git
-      ref: v0.1.0
+      ref: v0.2.0
 ```
 
 ```dart
@@ -23,11 +23,25 @@ await argos.captureError(error, stack);                   // errores que sí atr
 Para registrar solas las pantallas visitadas, agrega `ArgosNavigatorObserver(argos)` a `navigatorObservers`
 (o a `observers` de `GoRouter`).
 
+Para medir las peticiones HTTP, envuelve todo `main`; cubre `http.Client()` y `http.get/post`:
+
+```dart
+void main() => runWithArgos(() => miReporte, () async {
+  WidgetsFlutterBinding.ensureInitialized();
+  // ...
+  runApp(const App());
+}, hosts: {'midominio.com'});
+```
+
+De cada petición salen método, ruta, duración y estado; las que fallan (5xx o sin respuesta) quedan además en los
+logs. Para anotar lo tuyo: `argos.log('No se pudo sincronizar', level: 'error')`. Se envía por lotes cada minuto y
+al pasar la app a segundo plano.
+
 Se compila con `--dart-define=ARGOS_URL=... --dart-define=ARGOS_INGEST_TOKEN=...`. El token queda dentro de la
 app: usa uno propio para ella, que solo sirve para enviar.
 
 Antes de salir del teléfono se quitan correos, tokens, contraseñas y números de tarjeta, y las direcciones
-pierden su query. Máximo 20 envíos por minuto.
+pierden su query. Máximo 20 errores por minuto.
 
 ## Licencia
 
