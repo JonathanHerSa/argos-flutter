@@ -339,4 +339,99 @@ void main() {
       expect(http.Client(), isA<ArgosHttpClient>());
     });
   });
+
+  group('custom metrics', () {
+    List<Map<String, dynamic>> points() => [
+      for (final body in sent)
+        ...(body['points'] as List<dynamic>).cast<Map<String, dynamic>>(),
+    ];
+
+    test('adds counts, keeps the last gauge and sends them once', () async {
+      final client = argos()
+        ..count('orders')
+        ..count('orders', 4)
+        ..gauge('queue.size', 9, {'queue': 'mail'})
+        ..gauge('queue.size', 3, {'queue': 'mail'});
+      await client.flush();
+      await client.flush();
+
+      expect(sent, hasLength(1));
+      expect(
+        [for (final p in points()) (p['name'], p['value'], p['kind'])],
+        [('orders', 5, 'sum'), ('queue.size', 3, 'gauge')],
+      );
+      expect(points().first.containsKey('attributes'), isFalse);
+      expect(points().last['attributes'], {'queue': 'mail'});
+    });
+
+    test('summarises timings as count, p50 and p95', () async {
+      final client = argos();
+      for (var ms = 1; ms <= 100; ms += 1) {
+        client.timing('sync', ms);
+      }
+      await client.flush();
+
+      expect(
+        [for (final p in points()) (p['name'], p['value'], p['unit'])],
+        [
+          ('sync.count', 100, null),
+          ('sync.p50', 50, 'ms'),
+          ('sync.p95', 95, 'ms'),
+        ],
+      );
+    });
+
+    test('keeps only what Argos takes', () async {
+      final client = argos()
+        ..count('a', 1, {
+          'y': true,
+          'x': 'ana@example.com',
+          'token': 'abc',
+          'z': [1],
+        })
+        ..count('a', 1, {'token': 'abc', 'x': 'ana@example.com', 'y': true})
+        ..count('1bad')
+        ..count('con espacio')
+        ..count('n' * 121)
+        ..timing('n' * 115, 1)
+        ..timing('t', -1)
+        ..gauge('g', double.nan)
+        ..gauge('g', double.infinity);
+      await client.flush();
+
+      expect(points(), hasLength(1));
+      expect(points().single['value'], 2);
+      expect(points().single['attributes'], {
+        'token': '[hidden]',
+        'x': '[EMAIL]',
+        'y': true,
+      });
+    });
+
+    test('bounds the series and splits large batches', () async {
+      final wide = {
+        for (var i = 0; i < 8; i += 1) 'k$i'.padRight(60, 'k'): 'á' * 120,
+      };
+      final client = argos();
+      for (var i = 0; i < 150; i += 1) {
+        client.timing('t$i', 1, wide);
+      }
+      await client.flush();
+
+      expect(points(), hasLength(300));
+      expect(sent.length, greaterThan(1));
+      for (final body in sent) {
+        expect(utf8.encode(jsonEncode(body)).length, lessThan(90000));
+      }
+    });
+
+    test('does nothing when inert', () async {
+      final client = argos(url: '')
+        ..count('a')
+        ..gauge('a', 1)
+        ..timing('a', 1);
+      await client.flush();
+      expect(sent, isEmpty);
+    });
+  });
 }

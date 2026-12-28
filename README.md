@@ -1,6 +1,6 @@
 # argos_flutter
 
-Manda a Argos los errores de una app Flutter (con lo que pasó justo antes), sus logs, cuánto tardan sus peticiones y las trazas de las lentas o fallidas. Sin `ARGOS_URL` (https) y
+Manda a Argos los errores de una app Flutter (con lo que pasó justo antes), sus logs, cuánto tardan sus peticiones, las trazas de las lentas o fallidas y las métricas que tú definas. Sin `ARGOS_URL` (https) y
 `ARGOS_INGEST_TOKEN` no hace nada.
 
 ```yaml
@@ -8,7 +8,7 @@ dependencies:
   argos_flutter:
     git:
       url: https://github.com/JonathanHerSa/argos-flutter.git
-      ref: v0.4.0
+      ref: v0.5.0
 ```
 
 ```dart
@@ -44,6 +44,24 @@ segundos siguientes a una petición fallida lleva su `traceId`.
 `argos.captureDebugPrint()` guarda como
 advertencia las líneas de `debugPrint` que dicen que algo falló. Para anotar lo tuyo: `argos.log('No se pudo sincronizar', level: 'error')`. Se envía por lotes cada minuto y
 al pasar la app a segundo plano.
+
+## Métricas propias
+
+```dart
+argos.count('pedidos.creados');                         // suma; el valor por omisión es 1
+argos.gauge('cola.pendientes', 12, {'cola': 'envios'}); // se queda con el último valor
+argos.timing('sync.duracion', watch.elapsedMilliseconds); // sync.duracion.count, .p50 y .p95 (ms)
+```
+
+Se acumulan en memoria y salen en el mismo lote que los logs: cada minuto y al pasar la app a segundo plano. Cada
+teléfono manda lo suyo: Argos suma los contadores y promedia las lecturas y los percentiles, que se calculan sobre lo
+medido en ese teléfono desde el lote anterior (con una muestra de hasta 200 valores); no son percentiles de todos los
+usuarios.
+
+El nombre empieza con letra y solo lleva letras ASCII, números, `_`, `.`, `-` y `/` (hasta 120; en `timing`, 114).
+Las etiquetas son texto, número o booleano, hasta 8; úsalas con pocos valores posibles, nunca ids ni correos. Se
+guardan hasta 100 series distintas (nombre y etiquetas) por lote; lo que sobra o no cumple se descarta. Argos además
+limita las series por sistema. Requiere Argos con `/ingest/metrics`.
 
 Se compila con `--dart-define=ARGOS_URL=... --dart-define=ARGOS_INGEST_TOKEN=...`. El token queda dentro de la
 app: usa uno propio para ella, que solo sirve para enviar.

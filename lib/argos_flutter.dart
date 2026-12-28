@@ -1,4 +1,4 @@
-/// Errors, logs, HTTP performance and traces of a Flutter app, sent to Argos (`/api/v1/ingest/*`).
+/// Errors, logs, HTTP performance, traces and custom metrics of a Flutter app, sent to Argos (`/api/v1/ingest/*`).
 library;
 
 import 'dart:async';
@@ -20,6 +20,21 @@ const _maxRoutes = 100;
 const _maxSamples = 200;
 const _flushEvery = Duration(seconds: 60);
 const _maxPendingTraces = 30;
+
+/// The limits of `/ingest/metrics`: a batch outside them is refused as a whole.
+final _metricName = RegExp(r'^[A-Za-z][\w.\-/]{0,119}$');
+const _maxSeries = 100;
+const _maxPoints = 500;
+const _maxLabels = 8;
+const _maxLabelKey = 60;
+const _maxLabelValue = 120;
+const _maxBatchBytes = 80000;
+final _secretKey = RegExp(
+  r'passw|contrase|token|secret|authorization|cookie|api[_-]?key|signature|firma|llave',
+  caseSensitive: false,
+);
+
+enum _MetricType { count, gauge, timing }
 
 /// A request this slow, or one that failed, leaves a trace; of the rest, [_sampled] ones do.
 const _slowRequest = Duration(seconds: 1);
@@ -104,6 +119,7 @@ class Argos {
 
   final _logs = Queue<Map<String, Object>>();
   final _routes = <String, _Route>{};
+  final _metrics = <String, _Series>{};
   final _traces = Queue<Map<String, Object>>();
   final _random = Random();
   DebugPrintCallback? _debugPrint;
@@ -193,6 +209,69 @@ class Argos {
     });
     if (_logs.length > _maxPendingLogs) _logs.removeFirst();
     _scheduleFlush();
+  }
+
+  /// Adds [value] to a counter. Sent with the next batch; [attributes] are labels with few possible values.
+  void count(String name, [num value = 1, Map<String, Object?>? attributes]) =>
+      _metric(_MetricType.count, name, value, attributes);
+
+  /// A reading; the last one before the batch leaves wins.
+  void gauge(String name, num value, [Map<String, Object?>? attributes]) =>
+      _metric(_MetricType.gauge, name, value, attributes);
+
+  /// A duration, sent as `<name>.count`, `<name>.p50` and `<name>.p95` of this phone since the last batch.
+  void timing(
+    String name,
+    num milliseconds, [
+    Map<String, Object?>? attributes,
+  ]) {
+    if (milliseconds >= 0) {
+      _metric(_MetricType.timing, name, milliseconds, attributes);
+    }
+  }
+
+  void _metric(
+    _MetricType type,
+    String name,
+    num value,
+    Map<String, Object?>? attributes,
+  ) {
+    try {
+      if (!isActive || !value.isFinite) return;
+      final full = type == _MetricType.timing ? '$name.count' : name;
+      if (!_metricName.hasMatch(full)) return;
+      final labels = _labelsOf(attributes);
+      final key = jsonEncode([type.name, name, labels]);
+      var series = _metrics[key];
+      if (series == null) {
+        if (_metrics.length >= _maxSeries) return;
+        series = _metrics[key] = _Series(type, name, labels);
+      }
+      series.add(value, _random);
+      _scheduleFlush();
+    } catch (_) {
+      // Reporting never disturbs the app.
+    }
+  }
+
+  /// The same labels always in the same order, so they name the same series.
+  static Map<String, Object> _labelsOf(Map<String, Object?>? attributes) {
+    final labels = <String, Object>{};
+    if (attributes == null) return labels;
+    for (final key in attributes.keys.toList()..sort()) {
+      if (labels.length >= _maxLabels) break;
+      final value = attributes[key];
+      if (value is! String && value is! bool && value is! num) continue;
+      if (value is num && !value.isFinite) continue;
+      labels[key.length > _maxLabelKey
+          ? key.substring(0, _maxLabelKey)
+          : key] = _secretKey.hasMatch(key)
+          ? '[hidden]'
+          : value is String
+          ? _clean(value, _maxLabelValue)
+          : value!;
+    }
+    return labels;
   }
 
   /// One request the app made: its duration for the performance of the route, a breadcrumb, and a log when it
@@ -318,7 +397,7 @@ class Argos {
     }
   }
 
-  /// Sends the pending logs, request timings and traces. What Argos cannot take now is dropped.
+  /// Sends the pending logs, request timings, traces and metrics. What Argos cannot take now is dropped.
   Future<void> flush() async {
     _flushTimer?.cancel();
     _flushTimer = null;
@@ -328,6 +407,8 @@ class Argos {
     _routes.clear();
     final spans = [..._traces];
     _traces.clear();
+    final series = [..._metrics.values];
+    _metrics.clear();
     if (spans.isNotEmpty) {
       await _post('otlp/v1/traces', {
         'resourceSpans': [
@@ -353,6 +434,28 @@ class Argos {
         'items': [for (final route in routes) route.toJson()],
       }, _now());
     }
+    for (final points in _batchesOf(series)) {
+      await _post('metrics', {'points': points}, _now());
+    }
+  }
+
+  /// Points of the metrics, in batches Argos accepts.
+  List<List<Map<String, Object>>> _batchesOf(List<_Series> series) {
+    final at = _now().toUtc().toIso8601String();
+    final batches = <List<Map<String, Object>>>[];
+    var bytes = 0;
+    for (final point in series.expand((one) => one.points(at))) {
+      final size = utf8.encode(jsonEncode(point)).length + 1;
+      if (batches.isEmpty ||
+          batches.last.length >= _maxPoints ||
+          bytes + size > _maxBatchBytes) {
+        batches.add([]);
+        bytes = 0;
+      }
+      batches.last.add(point);
+      bytes += size;
+    }
+    return batches;
   }
 
   /// [level] is `warning`, `error` or `critical`.
@@ -458,6 +561,67 @@ class ArgosNavigatorObserver extends NavigatorObserver {
   @override
   void didReplace({Route<dynamic>? newRoute, Route<dynamic>? oldRoute}) =>
       _record(newRoute);
+}
+
+class _Series {
+  _Series(this.type, this.name, this.labels);
+
+  final _MetricType type;
+  final String name;
+  final Map<String, Object> labels;
+  final _samples = <num>[];
+  num _value = 0;
+  var _count = 0;
+
+  void add(num value, Random random) {
+    switch (type) {
+      case _MetricType.count:
+        _value += value;
+      case _MetricType.gauge:
+        _value = value;
+      case _MetricType.timing:
+        _count += 1;
+        if (_samples.length < _maxSamples) {
+          _samples.add(value);
+        } else {
+          // Reservoir: every call of the window has the same chance of being in the sample.
+          final at = random.nextInt(_count);
+          if (at < _maxSamples) _samples[at] = value;
+        }
+    }
+  }
+
+  Iterable<Map<String, Object>> points(String at) {
+    Map<String, Object> point(
+      String name,
+      num value,
+      String kind, [
+      String? unit,
+    ]) => {
+      'name': name,
+      'value': value,
+      'kind': kind,
+      'unit': ?unit,
+      'at': at,
+      if (labels.isNotEmpty) 'attributes': labels,
+    };
+    if (type != _MetricType.timing) {
+      // A sum can overflow, and JSON has no infinity.
+      if (!_value.isFinite) return const [];
+      return [point(name, _value, type == _MetricType.count ? 'sum' : 'gauge')];
+    }
+    final sorted = [..._samples]..sort();
+    num percentile(int percent) =>
+        sorted[((sorted.length * percent / 100).ceil() - 1).clamp(
+          0,
+          sorted.length - 1,
+        )];
+    return [
+      point('$name.count', _count, 'sum'),
+      point('$name.p50', percentile(50), 'gauge', 'ms'),
+      point('$name.p95', percentile(95), 'gauge', 'ms'),
+    ];
+  }
 }
 
 class _Route {
